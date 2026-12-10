@@ -28,6 +28,10 @@ temp/
 logs/
 *.pid
 
+# 本地测试与文档不提交
+/tests/
+/docs/
+
 WeKnora
 WeKnora-lite
 cmd/desktop/build/bin/
@@ -63,3 +67,4 @@ miniprogram/project.private.config.json
 
 # Locally built BrowserSkill runtime and extension bundles
 /artifacts/browserskill/
+backups/

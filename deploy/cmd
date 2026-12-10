@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# WeKnora deploy entrypoint. deploy/ avoids the repository root Go cmd/ directory.
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PROJECT_ROOT="${WEKNORA_PROJECT_ROOT:-$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)}"
+ENV_FILE="${WEKNORA_ENV_FILE:-${PROJECT_ROOT}/.env}"
+ENV_EXAMPLE="${WEKNORA_ENV_EXAMPLE:-${PROJECT_ROOT}/.env.example}"
+COMPOSE_FILE="${WEKNORA_COMPOSE_FILE:-${PROJECT_ROOT}/docker-compose.yml}"
+OVERRIDE_FILE="${WEKNORA_COMPOSE_OVERRIDE:-${PROJECT_ROOT}/docker-compose.ghcr.yml}"
+BACKUP_DIR="${WEKNORA_BACKUP_DIR:-${PROJECT_ROOT}/backups}"
+DOCKER_BIN="${WEKNORA_DOCKER_BIN:-docker}"
+CURL_BIN="${WEKNORA_CURL_BIN:-curl}"
+GIT_BIN="${WEKNORA_GIT_BIN:-git}"
+FFMPEG_BIN="${WEKNORA_FFMPEG_BIN:-ffmpeg}"
+APP_PORT="${WEKNORA_APP_PORT:-8080}"
+
+die() { printf '错误: %s\n' "$1" >&2; exit 1; }
+note() { printf '%s\n' "$1"; }
+
+load_env() {
+  [[ -f "$ENV_FILE" ]] || die "找不到配置 ${ENV_FILE}，请先执行 ./deploy/cmd install"
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+  # Exported, Git Bash rewrites /data/files to C:/Program Files/Git/data/files
+  unset LOCAL_STORAGE_BASE_DIR
+  APP_PORT="${WEKNORA_APP_PORT:-${APP_PORT:-8080}}"
+}
+
+compose() {
+  local args=(--env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+  # This fork ships its own images; official images only when explicitly disabled.
+  if [[ -f "$OVERRIDE_FILE" && "${WEKNORA_USE_GHCR:-1}" == "1" ]]; then
+    args+=(-f "$OVERRIDE_FILE")
+  fi
+  (cd "$PROJECT_ROOT" && "$DOCKER_BIN" compose "${args[@]}" "$@")
+}
+
+ensure_compose() {
+  command -v "$DOCKER_BIN" >/dev/null 2>&1 || die "找不到 docker"
+  "$DOCKER_BIN" info >/dev/null 2>&1 || die "Docker daemon 不可用"
+  "$DOCKER_BIN" compose version >/dev/null 2>&1 || die "需要 Docker Compose v2"
+}
+
+ensure_dirs() { mkdir -p "$BACKUP_DIR"; }
+
+refuse_build_proxy() {
+  local proxy
+  proxy="$(docker info --format '{{.HTTPProxy}}{{"\n"}}{{.HTTPSProxy}}' | sed '/^$/d' | head -n 1)"
+  # Docker Desktop sends the build through the host proxy. Concurrent apt gets 502 there.
+  [[ -z "$proxy" ]] || die "Docker 正在使用代理 ${proxy}。请关闭本机代理后重新执行。代理在并发拉取软件包时会返回 502，构建无法继续"
+}
+
+
+# Windows checkouts append CR, which makes an empty value look set.
+env_value() {
+  sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | tr -d ''
+}
+
+# Generate only when the key is empty; a rerun must not rotate it.
+ensure_secret() {
+  local key="$1" value
+  value="$(env_value "$key")"
+  [[ -n "$value" ]] && return 0
+  value="$2"
+  if grep -q "^${key}=" "$ENV_FILE"; then
+    # sed -i fails under Git Bash with "Invalid cross-device link".
+    local tmp
+    tmp="$(mktemp)"
+    sed "s|^${key}=.*|${key}=${value}|" "$ENV_FILE" > "$tmp"
+    cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+  else
+    printf '%s=%s
+' "$key" "$value" >> "$ENV_FILE"
+  fi
+}
+
+# Both password policies reject a value missing upper, lower, digit or special.
+ensure_admin_password() {
+  local raw upper
+  raw="$(openssl rand -hex 12)"
+  # ${var^^} leaves digits unchanged, so a hex slice can contain no letter.
+  upper="$(printf '%s' "$((RANDOM % 26 + 65))" | awk '{printf "%c", $1}')"
+  ensure_secret WEKNORA_BOOTSTRAP_ADMIN_PASSWORD "${raw:0:4}${upper}$(printf '%04d' "$((RANDOM % 10000))")!${raw:8:8}"
+}
+
+# Tests set WEKNORA_PSQL_BIN to a stub instead of the container psql.
+psql_exec() {
+  if [[ -n "${WEKNORA_PSQL_BIN:-}" ]]; then
+    "$WEKNORA_PSQL_BIN" "$1"
+    return
+  fi
+  docker exec -e PGPASSWORD="$DB_PASSWORD" WeKnora-postgres \
+    psql -U "${DB_USER:-postgres}" -d "${DB_NAME:-WeKnora}" -tAc "$1"
+}
+
+# Quote a value as a SQL string literal.
+sql_literal() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+
+# A rerun on a non-empty database must not add a second account.
+seed_admin_account() {
+  local count
+  count="$(psql_exec "SELECT count(*) FROM users;" | tr -d '[:space:]')"
+  [[ "$count" == "0" || "$count" =~ ^[1-9][0-9]*$ ]] || die "用户数查询失败，拒绝建账"
+  if [[ "$count" != "0" ]]; then
+    note "数据库已有用户，未新建账号"
+    return 0
+  fi
+  local hash user_id
+  # Windows python writes CRLF, and bash read keeps the CR inside the UUID.
+  read -r hash user_id < <(python -c "import bcrypt,sys,uuid; print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=10)).decode(), uuid.uuid4())" "$WEKNORA_BOOTSTRAP_ADMIN_PASSWORD" | sed "s/$(printf '\r')//g")
+  local sql_hash sql_email sql_user
+  sql_hash="$(sql_literal "$hash")"
+  sql_email="$(sql_literal "$WEKNORA_BOOTSTRAP_ADMIN_EMAIL")"
+  sql_user="$(sql_literal "$user_id")"
+  psql_exec "$(cat <<SQL
+BEGIN;
+WITH tenant AS (
+  INSERT INTO tenants (name, status, business) VALUES ('admin Workspace', 'active', '') RETURNING id
+)
+INSERT INTO users (id, username, email, password_hash, tenant_id, is_active, is_system_admin)
+SELECT ${sql_user}, 'admin', ${sql_email}, ${sql_hash}, tenant.id, true, true FROM tenant;
+INSERT INTO tenant_members (user_id, tenant_id, role, status)
+SELECT ${sql_user}, id, 'owner', 'active' FROM tenants WHERE name = 'admin Workspace' ORDER BY id DESC LIMIT 1;
+COMMIT;
+SQL
+)" >/dev/null
+}
+
+wait_http() {
+  local url="$1" i
+  for i in $(seq 1 30); do
+    if "${CURL_BIN}" --fail --silent --show-error --max-time 10 "$url" >/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+health_check() { wait_http "http://127.0.0.1:${APP_PORT}/health"; }
+
+run_backup() {
+  load_env
+  ensure_dirs
+  ensure_compose
+  local stamp db_file files_file env_file
+  stamp="$(date +%Y%m%d%H%M%S)"
+  db_file="${BACKUP_DIR}/db-${stamp}.dump"
+  files_file="${BACKUP_DIR}/files-${stamp}.tar.gz"
+  env_file="${BACKUP_DIR}/env-${stamp}"
+  compose exec -T postgres pg_dump -Fc -U "${DB_USER:-postgres}" "${DB_NAME:-WeKnora}" > "$db_file"
+  # Git Bash rewrites a container path starting with /data on Windows.
+  compose exec -T app tar -C ../data -czf - files > "$files_file"
+  cp "$ENV_FILE" "$env_file"
+  chmod 600 "$db_file" "$files_file" "$env_file" 2>/dev/null || true
+  note "备份完成: $BACKUP_DIR"
+}
+
+handle_install() {
+  ensure_dirs
+  if [[ "${WEKNORA_INSTALL_DRY_RUN:-0}" != "1" ]]; then
+    ensure_compose
+  fi
+  command -v openssl >/dev/null 2>&1 || die "找不到 openssl，无法生成随机密钥"
+
+  if [[ ! -f "$ENV_FILE" ]]; then
+    [[ -f "$ENV_EXAMPLE" ]] || die "缺少环境模板 $ENV_EXAMPLE"
+    cp "$ENV_EXAMPLE" "$ENV_FILE"
+  fi
+  ensure_secret DB_PASSWORD "$(openssl rand -hex 24)"
+  ensure_secret REDIS_PASSWORD "$(openssl rand -hex 24)"
+  ensure_secret JWT_SECRET "$(openssl rand -hex 32)"
+  ensure_secret SYSTEM_AES_KEY "$(openssl rand -hex 16)"
+  ensure_secret WEKNORA_BOOTSTRAP_ADMIN_EMAIL admin@weknora.local
+  ensure_admin_password
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+  note "已生成/补齐 $ENV_FILE（数据库/Redis 密码、JWT、AES Key）"
+
+  # Dry run checks env generation without a Docker daemon.
+  load_env
+  if [[ "${WEKNORA_INSTALL_DRY_RUN:-0}" == "1" ]]; then
+    note "dry run: 已生成 $ENV_FILE，跳过 Docker 启动"
+  else
+    if ! compose pull; then
+      # Docker Hub auth dies with EOF from this network; local images still start.
+      local image missing=0
+      while IFS= read -r image; do
+        [[ -n "$image" ]] || continue
+        "$DOCKER_BIN" image inspect "$image" >/dev/null 2>&1 || missing=1
+      done < <(compose config --images)
+      [[ "$missing" == "0" ]] || die "镜像拉取失败；请检查网络、镜像标签和包可见性。需要从源码构建请先执行 ./deploy/cmd build"
+      note "镜像拉取失败，改用本地镜像"
+    fi
+    compose up -d --remove-orphans
+    if ! health_check; then
+      die "容器已启动，但健康检查失败，请执行 ./deploy/cmd logs"
+    fi
+    note "WeKnora 已启动: http://127.0.0.1:${APP_PORT}"
+    seed_admin_account
+  fi
+  if [[ -t 1 ]]; then
+    printf '管理员账号: \033[36m%s\033[0m\n' "$WEKNORA_BOOTSTRAP_ADMIN_EMAIL"
+    printf '管理员密码: \033[33m%s\033[0m\n' "$WEKNORA_BOOTSTRAP_ADMIN_PASSWORD"
+  else
+    note "管理员账号: ${WEKNORA_BOOTSTRAP_ADMIN_EMAIL}"
+    note "管理员密码: ${WEKNORA_BOOTSTRAP_ADMIN_PASSWORD}"
+  fi
+}
+
+handle_update() {
+  load_env
+  ensure_compose
+  run_backup
+  if [[ "${WEKNORA_SKIP_GIT:-0}" != "1" ]]; then
+    "$GIT_BIN" -C "$PROJECT_ROOT" fetch origin main
+    "$GIT_BIN" -C "$PROJECT_ROOT" merge --ff-only origin/main
+  fi
+  if [[ "${1:-}" == "--build" ]]; then
+    refuse_build_proxy
+    compose build app frontend docreader
+    compose up -d --remove-orphans
+  else
+    compose pull
+    compose up -d --remove-orphans
+  fi
+  if ! health_check; then
+    die "升级后健康检查失败；备份在 ${BACKUP_DIR}，请查看 ./deploy/cmd logs 并手工回滚镜像"
+  fi
+  note "升级完成"
+}
+
+handle_backup() { run_backup; }
+handle_start() { load_env; ensure_compose; compose up -d --remove-orphans; health_check || die "启动后健康检查失败"; }
+handle_stop() { load_env; ensure_compose; compose stop; }
+# compose restart keeps the old container environment.
+handle_restart() { load_env; ensure_compose; compose up -d --remove-orphans; health_check || die "重启后健康检查失败"; }
+handle_status() { load_env; ensure_compose; compose ps; }
+handle_logs() { load_env; ensure_compose; compose logs --tail=200 -f; }
+handle_health() { load_env; health_check && note "health ok"; }
+handle_pull() { load_env; ensure_compose; compose pull; }
+handle_build() {
+  load_env; ensure_compose
+  refuse_build_proxy
+  export APK_MIRROR_ARG="${APK_MIRROR_ARG:-mirrors.tuna.tsinghua.edu.cn}"
+  export APT_MIRROR="${APT_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn}"
+  export GOPROXY_ARG="${GOPROXY_ARG:-${GOPROXY:-https://goproxy.cn,direct}}"
+  local target="${1:-all}"
+  case "$target" in
+    all) compose build app frontend docreader ;;
+    app|frontend|docreader) compose build "$target" ;;
+    *) die "用法: ./deploy/cmd build [all|app|frontend|docreader]" ;;
+  esac
+}
+handle_sync() { load_env; "$GIT_BIN" -C "$PROJECT_ROOT" pull --ff-only; }
+handle_version() {
+  load_env
+  note "commit: $("$GIT_BIN" -C "$PROJECT_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  note "image tag: ${WEKNORA_IMAGE_TAG:-${WEKNORA_VERSION:-v0.9.1}}"
+}
+handle_restore() {
+  [[ "${1:-}" == "--yes" && -n "${2:-}" ]] || die "用法: ./deploy/cmd restore --yes <备份目录>"
+  local dir="$2"
+  [[ -f "$dir" ]] || [[ -d "$dir" ]] || die "备份目录不存在: $dir"
+  load_env; ensure_compose
+  local db_file files_file
+  db_file="$(find "$dir" -maxdepth 1 -name 'db-*.dump' | sort | tail -1)"
+  files_file="$(find "$dir" -maxdepth 1 -name 'files-*.tar.gz' | sort | tail -1)"
+  [[ -n "$db_file" && -n "$files_file" ]] || die "备份目录缺少 db dump 或 files tar"
+  compose stop app frontend
+  compose exec -T postgres dropdb --force -U "${DB_USER:-postgres}" "${DB_NAME:-WeKnora}"
+  compose exec -T postgres createdb -T template0 -U "${DB_USER:-postgres}" "${DB_NAME:-WeKnora}"
+  compose exec -T postgres pg_restore -U "${DB_USER:-postgres}" -d "${DB_NAME:-WeKnora}" < "$db_file"
+  compose run --rm --no-deps -T --entrypoint tar app -xzf - -C ../data < "$files_file"
+  compose up -d
+  health_check || die "恢复后健康检查失败"
+  note "恢复完成"
+}
+handle_doctor() {
+  load_env
+  ensure_compose
+  command -v "$CURL_BIN" >/dev/null 2>&1 || die "找不到 curl"
+  command -v "$GIT_BIN" >/dev/null 2>&1 || die "找不到 git"
+  command -v "$FFMPEG_BIN" >/dev/null 2>&1 || note "警告: 找不到 ffmpeg（媒体预处理需要）"
+  for key in DB_PASSWORD REDIS_PASSWORD JWT_SECRET SYSTEM_AES_KEY; do
+    [[ -n "${!key:-}" ]] || die "环境变量 $key 为空"
+  done
+  local aes_len=${#SYSTEM_AES_KEY}
+  [[ "$aes_len" -eq 32 ]] || die "SYSTEM_AES_KEY 必须正好 32 个 ASCII 字符（当前 $aes_len）"
+  health_check || die "健康检查失败"
+  note "doctor ok: health=200, SYSTEM_AES_KEY=32"
+}
+
+handle_help() {
+  cat <<'EOF'
+用法: ./deploy/cmd <command>
+  install                 生成 .env 并启动
+  update [--build]        备份、拉代码/镜像、重启、健康检查
+  backup                  备份数据库、文件、.env
+  restore --yes <dir>     恢复备份（破坏性，需 --yes）
+  build [all|app|frontend|docreader]
+  pull / start / stop / restart / status / logs / health
+  sync / version / doctor / help
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    install) handle_install ;;
+    update) handle_update "$@" ;;
+    backup) handle_backup ;;
+    restore) handle_restore "$@" ;;
+    build) handle_build "$@" ;;
+    pull) handle_pull ;;
+    start) handle_start ;;
+    stop) handle_stop ;;
+    restart) handle_restart ;;
+    status) handle_status ;;
+    logs) handle_logs ;;
+    health) handle_health ;;
+    sync) handle_sync ;;
+    version) handle_version ;;
+    doctor) handle_doctor ;;
+    help|-h|--help) handle_help ;;
+    *) die "未知命令: $cmd（执行 ./deploy/cmd help）" ;;
+  esac
+}
+
+main "$@"
