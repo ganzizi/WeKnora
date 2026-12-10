@@ -110,8 +110,14 @@ seed_admin_account() {
     return 0
   fi
   local hash user_id
-  # Windows python writes CRLF, and bash read keeps the CR inside the UUID.
-  read -r hash user_id < <(python -c "import bcrypt,sys,uuid; print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=10)).decode(), uuid.uuid4())" "$WEKNORA_BOOTSTRAP_ADMIN_PASSWORD" | sed "s/$(printf '\r')//g")
+  # The server image has python3 and uv; the host often has neither command.
+  local hasher='import bcrypt,sys,uuid; print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=10)).decode(), uuid.uuid4())'
+  if [[ -n "${WEKNORA_PSQL_BIN:-}" ]]; then
+    read -r hash user_id < <(python -c "$hasher" "$WEKNORA_BOOTSTRAP_ADMIN_PASSWORD" | sed "s/$(printf '\r')//g")
+  else
+    read -r hash user_id < <(docker exec WeKnora-app uvx --with bcrypt python3 -c "$hasher" "$WEKNORA_BOOTSTRAP_ADMIN_PASSWORD")
+  fi
+  [[ "$hash" == \$2* && -n "$user_id" ]] || die "管理员密码哈希失败"
   local sql_hash sql_email sql_user
   sql_hash="$(sql_literal "$hash")"
   sql_email="$(sql_literal "$WEKNORA_BOOTSTRAP_ADMIN_EMAIL")"

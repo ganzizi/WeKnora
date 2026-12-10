@@ -1,11 +1,11 @@
 services:
   frontend:
-    image: ghcr.io/ganzizi/weknora-ui:${WEKNORA_IMAGE_TAG:-latest}
+    image: ${WEKNORA_IMAGE_REGISTRY:-ccr.ccs.tencentyun.com/tx-weknora}/weknora-ui:${WEKNORA_IMAGE_TAG:-latest}
   app:
-    image: ghcr.io/ganzizi/weknora-app:${WEKNORA_IMAGE_TAG:-latest}
+    image: ${WEKNORA_IMAGE_REGISTRY:-ccr.ccs.tencentyun.com/tx-weknora}/weknora-app:${WEKNORA_IMAGE_TAG:-latest}
   docreader:
-    image: ghcr.io/ganzizi/weknora-docreader:${WEKNORA_IMAGE_TAG:-latest}
+    image: ${WEKNORA_IMAGE_REGISTRY:-ccr.ccs.tencentyun.com/tx-weknora}/weknora-docreader:${WEKNORA_IMAGE_TAG:-latest}
   docreader-auth-init:
-    image: ghcr.io/ganzizi/weknora-docreader:${WEKNORA_IMAGE_TAG:-latest}
+    image: ${WEKNORA_IMAGE_REGISTRY:-ccr.ccs.tencentyun.com/tx-weknora}/weknora-docreader:${WEKNORA_IMAGE_TAG:-latest}
   sandbox:
-    image: ghcr.io/ganzizi/weknora-sandbox:${WEKNORA_IMAGE_TAG:-latest}
+    image: ${WEKNORA_IMAGE_REGISTRY:-ccr.ccs.tencentyun.com/tx-weknora}/weknora-sandbox:${WEKNORA_IMAGE_TAG:-latest}
