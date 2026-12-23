@@ -14,5 +14,7 @@ jobs:
     steps:
       - name: Merge Tencent/WeKnora main
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITHUB_TOKEN cannot push workflow-file changes made upstream (HTTP 422).
+          # SYNC_TOKEN is a token with repo + workflow write on this fork.
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: gh api --method POST "repos/${{ github.repository }}/merge-upstream" -f branch=main
